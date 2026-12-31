@@ -82,3 +82,67 @@ double statistic(const double *x, const double *y, size_t n, int spearman) {
   free(v);
   return answer;
 }
+
+// Independent, vectorized reference for the centered cross product.
+#include <arm_neon.h>
+double dot(const double *a, const double *b, size_t n) {
+  float64x2_t s0 = vdupq_n_f64(0), s1 = s0, s2 = s0, s3 = s0;
+  size_t i = 0;
+  for (; i + 8 <= n; i += 8) {
+    s0 = vfmaq_f64(s0, vld1q_f64(a+i), vld1q_f64(b+i));
+    s1 = vfmaq_f64(s1, vld1q_f64(a+i+2), vld1q_f64(b+i+2));
+    s2 = vfmaq_f64(s2, vld1q_f64(a+i+4), vld1q_f64(b+i+4));
+    s3 = vfmaq_f64(s3, vld1q_f64(a+i+6), vld1q_f64(b+i+6));
+  }
+  double sum = vaddvq_f64(vaddq_f64(vaddq_f64(s0,s1),vaddq_f64(s2,s3)));
+  for (; i < n; i++)
+    sum += a[i]*b[i];
+  return sum;
+}
+
+#ifdef BENCH_MAIN
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+// The two benchmark files contain only unquoted numeric records.
+int main(int argc, char **argv) {
+  if (argc != 5) return 1;
+  FILE *file = fopen(argv[1], "r");
+  char line[4096];
+  if (!file || !fgets(line, sizeof line, file)) return 2;
+  int ix = -1, iy = -1, col = 0;
+  const char *sep = ",\r\n";
+  for (char *s = strtok(line, sep); s; s = strtok(NULL, sep), col++) {
+    if (!strcmp(s, argv[2])) ix = col;
+    if (!strcmp(s, argv[3])) iy = col;
+  }
+  if (ix < 0 || iy < 0) return 3;
+  size_t n = 0, capacity = 1024;
+  double *x = malloc(capacity*sizeof(double)), *y = malloc(capacity*sizeof(double));
+  while (fgets(line, sizeof line, file)) {
+    if (n == capacity) {
+      capacity *= 2;
+      x = realloc(x, capacity*sizeof(double));
+      y = realloc(y, capacity*sizeof(double));
+    }
+    if (!x || !y) return 4;
+    col = 0;
+    for (char *s = strtok(line, sep); s; s = strtok(NULL, sep), col++) {
+      if (col == ix) x[n] = strtod(s, NULL);
+      if (col == iy) y[n] = strtod(s, NULL);
+    }
+    if (col <= ix || col <= iy) return 5;
+    n++;
+  }
+  fclose(file);
+  int rho = !strcmp(argv[4],"spearman");
+  uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+  double value = statistic(x, y, n, rho);
+  double secs = (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - start)*1e-9;
+  printf("MEASURE %.17g %.12g %zu\n", value, secs, n);
+  free(x);
+  free(y);
+  return 0;
+}
+#endif

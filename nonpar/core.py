@@ -1,12 +1,24 @@
-from collections import Counter
-from math import erfc, sqrt, exp, log, lgamma, log1p, pi, isfinite, fsum
-from pathlib import Path
 import ctypes as ct
+from array import array
+from collections import Counter
+from math import erfc, exp, fsum, isfinite, lgamma, log, log1p, pi, sqrt
+from pathlib import Path
 
 lib = ct.CDLL(str(Path(__file__).resolve().parents[1] / "target/nonpar.dylib"))
 for fn, scalar in [(lib.dot, ct.c_double), (lib.inversions, ct.c_int64)]:
     fn.argtypes = [ct.POINTER(scalar), ct.POINTER(scalar), ct.c_size_t]
     fn.restype = scalar
+
+
+double = ct.POINTER(ct.c_double)
+indices = ct.POINTER(ct.c_uint32)
+wide = ct.POINTER(ct.c_int64)
+lib.order.argtypes = [double, indices, indices, ct.c_size_t, indices, wide, ct.c_int]
+lib.order.restype = ct.c_int
+lib.midranks.argtypes = [double, indices, double, ct.c_size_t, wide]
+lib.midranks.restype = None
+lib.gather.argtypes = [double, indices, double, ct.c_size_t, wide]
+lib.gather.restype = ct.c_int64
 
 
 def sample(x):
@@ -42,6 +54,8 @@ def ties(x):
 
 
 def result(stat, p, **kw):
+    if not isfinite(stat) or not isfinite(p):
+        raise ArithmeticError("nonfinite test result")
     return dict(statistic=stat, pvalue=min(1.0, max(0.0, p)), **kw)
 
 
@@ -55,15 +69,19 @@ def student(t, df):
         return 1.0
     a, b = df / 2, 0.5
     y = t * t / (df + t * t)
-    if y >= 1:
+    x = df / (df + t * t)
+    if not x:
         return 0.0
-    x = 1 - y
+    if not y:
+        return 1.0
     norm = (
         lgamma(a + b) - lgamma(a)
         if a < 500
         else 0.5 * log(a) - 1 / (8 * a) + 1 / (192 * a**3)
     )
-    factor = exp(norm - 0.5 * log(pi) + a * log1p(-y) + b * log(y))
+    factor = exp(
+        norm - 0.5 * log(pi) + a * (log1p(-y) if y < 0.5 else log(x)) + b * log(y)
+    )
     flip = x > (a + 1) / (a + b + 2)
     if flip:
         a, b, x = b, a, y
@@ -98,45 +116,101 @@ def chi(q, df):
     )
 
 
-def spearman(x, y):
-    x, y, n = paired(x, y)
-    if n < 3:
-        raise ValueError("need three pairs")
+def _buffer(values):
+    try:
+        view = memoryview(values)
+        if (
+            view.format == "d"
+            and view.ndim == 1
+            and view.c_contiguous
+            and not view.readonly
+        ):
+            return (ct.c_double * len(view)).from_buffer(view)
+    except TypeError:
+        view = None
+    data = array("d", map(float, values))
+    return (ct.c_double * len(data)).from_buffer(data)
+
+
+def _rank_pair(x, y, knight):
+    x, y = _buffer(x), _buffer(y)
+    n = len(x)
+    if n != len(y) or n < (2 if knight else 3) or n >= 2**32:
+        raise ValueError("invalid number of pairs")
+    idx = ct.c_uint32 * n
     vec = ct.c_double * n
-    a, b = [vec(*(v - (n + 1) / 2 for v in ranks(z))) for z in (x, y)]
-    den = sqrt(lib.dot(a, a, n) * lib.dot(b, b, n))
-    if not den:
-        raise ValueError("constant variable")
+    order, tmp, hist, keys = idx(), idx(), (ct.c_uint32 * 256)(), (ct.c_int64 * n)()
+
+    def rank(z, init):
+        out = vec()
+        counts = (ct.c_int64 * 3)()
+        if lib.order(z, order, tmp, n, hist, keys, init):
+            raise ValueError("expected finite sample")
+        lib.midranks(z, order, out, n, counts)
+        two, three, k = counts
+        if k < 2:
+            raise ValueError("constant variable")
+        if n >= 2**21:
+            three = sum(t * (t - 1) * (t - 2) for t in Counter(z).values())
+        return out, (two // 2, three, 2 * three + 9 * two, k)
+
+    yr, my = rank(y, 1)
+    xr, mx = rank(x, int(not knight))
+    if knight:
+        joint = lib.gather(x, order, yr, n, keys)
+        inv = lib.inversions(keys, ct.cast(xr, wide), n)
+        return n, mx, my, joint, inv
+
+    # Sum of squared doubled midranks from the tie factorial moments.
+    def norm(moments):
+        pairs, third, _, _ = moments
+        return (n**3 - n - third - 6 * pairs) // 3
+
+    return n, xr, yr, norm(mx), norm(my)
+
+
+def spearman(x, y):
+    n, a, b, xx, yy = _rank_pair(x, y, False)
+    den = sqrt(xx * yy)
     r = max(-1.0, min(1.0, lib.dot(a, b, n) / den))
     return result(
-        r, 0 if abs(r) == 1 else student(r * sqrt((n - 2) / (1 - r * r)), n - 2)
+        r,
+        0 if abs(r) == 1 else student(r * sqrt((n - 2) / ((1 - r) * (1 + r))), n - 2),
+        n=n,
     )
 
 
-def kendall(x, y, variant="b"):
-    x, y, n = paired(x, y)
-    if n < 2 or variant not in ("a", "b", "c"):
-        raise ValueError("invalid length or variant")
-    pairs = sorted(zip(x, y))
-    ids = {v: i for i, v in enumerate(sorted(set(y)))}
-    buf = ct.c_int64 * n
-    inv = lib.inversions(buf(*(ids[v] for _, v in pairs)), buf(), n)
+def _inversion_tail(n, inv):
+    # Inserting the jth distinct observation adds 0,...,j-1 inversions.
+    # Use a running window and symmetry to retain only the nearer tail.
+    from math import factorial
 
-    def moments(z):
-        counts = Counter(z).values()
-        return (
-            sum(t * (t - 1) // 2 for t in counts),
-            sum(t * (t - 1) * (t - 2) for t in counts),
-            sum(t * (t - 1) * (2 * t + 5) for t in counts),
-        )
+    limit = min(inv, n * (n - 1) // 2 - inv)
+    dp = [1] + [0] * limit
+    for j in range(2, n + 1):
+        row = []
+        window = 0
+        for i, count in enumerate(dp):
+            window += count
+            if i >= j:
+                window -= dp[i - j]
+            row.append(window)
+        dp = row
+    return min(1.0, 2 * sum(dp) / factorial(n))
 
-    a, u, v = moments(x)
-    b, w, h = moments(y)
+
+def kendall(x, y, variant="b", method="asymptotic"):
+    if method not in ("exact", "asymptotic"):
+        raise ValueError("expected exact or asymptotic")
+
+    if variant not in ("a", "b", "c"):
+        raise ValueError("invalid variant")
+    n, (a, u, v, kx), (b, w, h, ky), joint, inv = _rank_pair(x, y, True)
+    if method == "exact" and (a or b):
+        raise ValueError("exact Kendall requires untied observations")
     m = n * (n - 1)
-    score = m // 2 - a - b + moments(pairs)[0] - 2 * inv
-    k = min(len(ids), len(set(x)))
-    if k < 2:
-        raise ValueError("constant variable")
+    score = m // 2 - a - b + joint - 2 * inv
+    k = min(kx, ky)
     den = {
         "a": m / 2,
         "b": sqrt((m // 2 - a) * (m // 2 - b)),
@@ -147,4 +221,53 @@ def kendall(x, y, variant="b"):
         + 2 * a * b / m
         + (u * w / (9 * m * (n - 2)) if n > 2 else 0)
     )
-    return result(score / den, normal(score / sqrt(var)))
+    return result(
+        score / den,
+        _inversion_tail(n, inv) if method == "exact" else normal(score / sqrt(var)),
+        n=n,
+        score=score,
+        discordant=inv,
+        ties_x=a,
+        ties_y=b,
+        joint_ties=joint,
+        score_se=sqrt(var),
+    )
+
+
+def bootstrap(
+    x, y, *, method="spearman", resamples=999, confidence=0.95, seed=0, **options
+):
+    """Paired, observation-level percentile interval for a rank correlation."""
+    from random import Random
+    from statistics import stdev
+
+    if method not in ("spearman", "kendall") or resamples < 2 or not 0 < confidence < 1:
+        raise ValueError("invalid bootstrap settings")
+    x, y, n = paired(x, y)
+    fn = spearman if method == "spearman" else kendall
+    answer = fn(x, y, **options)
+    rng = Random(seed)
+    draws = []
+    for _ in range(resamples):
+        idx = rng.choices(range(n), k=n)
+        a = [x[i] for i in idx]
+        b = [y[i] for i in idx]
+        if min(a) == max(a) or min(b) == max(b):
+            raise ValueError("undefined correlation in constant bootstrap replicate")
+        draws.append(fn(a, b, **options)["statistic"])
+    draws.sort()
+
+    def quantile(p):
+        pos = (resamples - 1) * p
+        i = int(pos)
+        return draws[i] + (pos - i) * (draws[min(i + 1, resamples - 1)] - draws[i])
+
+    alpha = (1 - confidence) / 2
+    return dict(
+        answer,
+        se=stdev(draws),
+        interval=[quantile(alpha), quantile(1 - alpha)],
+        confidence=confidence,
+        resamples=resamples,
+        seed=seed,
+    )

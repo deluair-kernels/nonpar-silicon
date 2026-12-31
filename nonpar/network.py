@@ -2,6 +2,7 @@ from collections import Counter, defaultdict
 from functools import lru_cache
 from math import comb, erfc, sqrt
 from operator import index
+
 from .core import result, sample
 from .rank import exact
 
@@ -39,12 +40,34 @@ def counts(table):
     return a
 
 
+def _hypergeometric(a):
+    # Adjacent hypergeometric probabilities as exact integer weights.
+    m, n = map(sum, a)
+    k = a[0][0] + a[1][0]
+    observed = comb(m, a[0][0]) * comb(n, a[1][0])
+    den = comb(m + n, k)
+    start = max(0, k - n)
+    weight = comb(m, start) * comb(n, k - start)
+    tail = 0
+    for i in range(start, min(m, k) + 1):
+        if weight <= observed:
+            tail += weight
+        weight = weight * (m - i) * (k - i) // ((i + 1) * (n - k + i + 1))
+    return result(observed / den, tail / den)
+
+
 def fisher(table):
     a = counts(table)
     rows = sorted(filter(None, map(sum, a)))
     cols = sorted(filter(None, map(sum, zip(*a))))
     if not rows:
         raise ValueError("empty margins")
+    if min(len(rows), len(cols)) == 1:
+        return result(1, 1)
+    a = [row for row in a if sum(row)]
+    a = list(zip(*(col for col in zip(*a) if sum(col))))
+    if len(rows) == len(cols) == 2:
+        return _hypergeometric(a)
     if len(rows) < len(cols):
         rows, cols = cols, rows
         a = list(zip(*a))
@@ -119,7 +142,7 @@ def jonckheere(groups, alternative="increasing", method="auto"):
         prev = [a + b for a, b in zip(prev, row)]
     center = (n * n - sum(t * t for t in sizes)) // 2
     diff = obs - center
-    totals = [sum(b.values()) for b in blocks.values()]
+    totals = [sum(blocks[v].values()) for v in sorted(blocks)]
     if exact(method, n <= 12 and len(groups) <= 6):
         dp = {((0,) * len(groups), 0): 1}
         for t in totals:
@@ -141,7 +164,9 @@ def jonckheere(groups, alternative="increasing", method="auto"):
         def moment(seq, fn):
             return sum(fn(t) for t in seq)
 
-        f = lambda t: t * (t - 1) * (2 * t + 5)
+        def f(t):
+            return t * (t - 1) * (2 * t + 5)
+
         var = (f(n) - moment(sizes, f) - moment(totals, f)) / 18
         for j in (2, 3):
             if n >= j:

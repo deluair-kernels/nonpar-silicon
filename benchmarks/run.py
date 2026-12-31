@@ -1,193 +1,239 @@
-import ctypes as ct
-import hashlib
+"""Collect process measurements or audit the checked-in benchmark report."""
+
 import json
 import math
-from pathlib import Path
 import platform
 import statistics
 import subprocess
-import time
-from collections import Counter
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
 
 import numpy as np
 import scipy
 from scipy import stats
-import statsmodels
-from statsmodels.datasets import randhie
+
 import nonpar
+from nonpar.files import load_columns
 
-RUNS = 7
-target = Path("target")
-data = randhie.load_pandas().data[["mdvis", "disea"]]
-x, y = [np.ascontiguousarray(data[c], dtype=np.float64) for c in data]
-a, b = x.tolist(), y.tolist()
-n = len(a)
-ref = ct.CDLL("target/reference.dylib").statistic
-vec = np.ctypeslib.ndpointer(dtype=np.float64, ndim=1, flags="C_CONTIGUOUS")
-ref.argtypes = [vec, vec, ct.c_size_t, ct.c_int]
-ref.restype = ct.c_double
+from .engines import CASES, RUNS, TARGET, R, digest, measure, prepare
+
+REPORT = Path("benchmarks/results.json")
+README = Path("README.md")
+ENGINES = ("nonpar", "clang", "SciPy", "R", "Stata")
+METHODS = ("kendall", "spearman", "dot")
+TOL = 1e-10
 
 
-def untied(z):
-    return math.comb(n, 2) - sum(math.comb(v, 2) for v in Counter(z).values())
+def require(ok, detail):
+    if not ok:
+        raise ValueError(detail)
 
 
-def python_tau():
-    # Count wins and losses against completed x groups with a Fenwick tree.
-    import itertools
-
-    ids = {v: i + 1 for i, v in enumerate(sorted(set(b)))}
-    tree = [0] * (len(ids) + 1)
-
-    def prefix(i):
-        s = 0
-        while i:
-            s += tree[i]
-            i -= i & -i
-        return s
-
-    score = seen = 0
-    for _, group in itertools.groupby(sorted(zip(a, b)), key=lambda z: z[0]):
-        row = [ids[v] for _, v in group]
-        for i in row:
-            score += prefix(i - 1) + prefix(i) - seen
-        for i in row:
-            seen += 1
-            while i < len(tree):
-                tree[i] += 1
-                i += i & -i
-    return score / math.sqrt(untied(a) * untied(b))
+def output(*cmd):
+    return subprocess.check_output(cmd, text=True, stderr=subprocess.STDOUT).strip()
 
 
-def stata():
-    paths = list(Path("/Applications/StataNow").glob("*.app/Contents/MacOS/stata-se"))
-    if not paths:
-        return {}
-    data.to_csv(target / "data.csv", index=False)
-    lines = ["quietly import delimited data.csv, asdouble"]
-    for i, (command, key) in enumerate([("ktau", "tau_b"), ("spearman", "rho")], 1):
-        for _ in range(RUNS):
-            lines.extend(
-                [
-                    "timer clear",
-                    f"timer on {i}",
-                    f"quietly {command} mdvis disea",
-                    f"timer off {i}",
-                    f"scalar answer = r({key})",
-                    "quietly timer list",
-                    f'display "RESULT {i} " %24.17g answer " " %18.12g r(t{i})',
-                ]
-            )
-    (target / "bench.do").write_text("\n".join(lines + ["exit, clear", ""]))
-    subprocess.run([paths[0], "-b", "do", "bench.do"], cwd=target, check=True)
-    log = (target / "bench.log").read_text()
-    out = {1: [], 2: []}
-    for line in log.splitlines():
-        if line.startswith("RESULT "):
-            _, i, val, secs = line.split()
-            out[int(i)].append((float(val), 1000 * float(secs)))
-    if any(len(v) != RUNS for v in out.values()):
-        raise RuntimeError("incomplete Stata run")
-    return out
-
-
-def timed(fn):
-    t = time.perf_counter_ns()
-    value = fn()
-    return value, (time.perf_counter_ns() - t) / 1e6
-
-
-def run():
-    report = {
-        "cpu": subprocess.check_output(
-            ["sysctl", "-n", "machdep.cpu.brand_string"], text=True
-        ).strip(),
-        "macOS": platform.mac_ver()[0],
+def environment():
+    log = (TARGET / "bench_stata.log").read_text()
+    version = next(
+        l.split("StataNow ")[1].strip() for l in log.splitlines() if "StataNow " in l
+    )
+    require("SE" in log and version == "19.5", "Stata edition/version")
+    return {
+        "utc": datetime.now(UTC).isoformat(),
+        "cpu": output("sysctl", "-n", "machdep.cpu.brand_string"),
+        "cores": int(output("sysctl", "-n", "hw.ncpu")),
+        "ram_bytes": int(output("sysctl", "-n", "hw.memsize")),
+        "os": platform.platform(),
         "python": platform.python_version(),
-        "scipy": scipy.__version__,
         "numpy": np.__version__,
-        "statsmodels": statsmodels.__version__,
-        "dataset": "randhie mdvis disea",
-        "n": n,
-        "runs": RUNS,
-        "input_sha256": hashlib.sha256(x.tobytes() + y.tobytes()).hexdigest(),
-        "results": {},
+        "scipy": scipy.__version__,
+        "R": output(R, "--version"),
+        "StataNow SE": version,
+        "clang": output("clang", "--version").splitlines()[0],
+        "flags": "-std=c11 -O3 -mcpu=native",
+        "dylib_bytes": (TARGET / "nonpar.dylib").stat().st_size,
     }
-    st = stata()
-    if st:
-        report["stata"] = next(
-            line.split("StataNow ")[1].strip()
-            for line in (target / "bench.log").read_text().splitlines()
-            if "StataNow " in line
-        )
-    u, v = [2 * stats.rankdata(z) - n - 1 for z in (x, y)]
-    for i, name in enumerate(["kendall", "spearman"], 1):
-        funcs = {
-            "nonpar": lambda name=name: getattr(nonpar, name)(a, b)["statistic"],
-            "C": lambda i=i: ref(x, y, n, i - 1),
-            "SciPy": (lambda: stats.kendalltau(x, y).statistic)
-            if i == 1
-            else (lambda: stats.spearmanr(x, y).statistic),
-            "Python": python_tau
-            if i == 1
-            else lambda: statistics.correlation(a, b, method="ranked"),
-        }
-        measurements = {k: [timed(fn) for _ in range(RUNS)] for k, fn in funcs.items()}
-        if st:
-            measurements["Stata"] = st[i]
-        scale = (
-            math.sqrt(untied(a) * untied(b)) if i == 1 else math.sqrt((u @ u) * (v @ v))
-        )
-        value = measurements["C"][0][0]
-        checksum = round(value * scale)
-        for k, samples in measurements.items():
-            for val, ms in samples:
-                if (
-                    abs(val - value) > 1e-10
-                    or round(val * scale) != checksum
-                    or ms <= 0
-                ):
-                    raise ArithmeticError((k, name, val, value, ms))
-        times = {k: [ms for _, ms in samples] for k, samples in measurements.items()}
-        med = {k: statistics.median(v) for k, v in times.items()}
-        report["results"][name] = dict(
-            statistic=value,
-            integer_checksum=checksum,
-            ms=times,
-            median_ms=med,
-            speedup={k: v / med["nonpar"] for k, v in med.items() if k != "nonpar"},
-        )
-        print(name, value, checksum, med, flush=True)
-    path = Path("benchmarks/results.json")
-    if path.exists():
-        old = json.loads(path.read_text())
-        if old["input_sha256"] != report["input_sha256"] or any(
-            old["results"][k]["integer_checksum"] != v["integer_checksum"]
-            for k, v in report["results"].items()
-        ):
-            raise ArithmeticError("checksum drift")
-    readme = Path("README.md")
-    before, tail = readme.read_text().split("<!-- timings -->")
-    after = tail.split("<!-- end timings -->")[1]
-    rows = [
-        "| Statistic | nonpar | Python | SciPy | C -O3 | StataNow SE |\n|---|---:|---:|---:|---:|---:|"
+
+
+def survey():
+    path = Path("data", CASES["sipp"][0])
+    (wealth, eligible), _, _ = load_columns(path, ["net_tfa", "e401"])
+    a, b = [np.asarray(wealth)[np.asarray(eligible) == g] for g in (0, 1)]
+    r = nonpar.mann_whitney(a, b)
+    ref = stats.mannwhitneyu(a, b, method="asymptotic")
+    require(
+        r["statistic"] == ref.statistic
+        and math.isclose(r["pvalue"], ref.pvalue, rel_tol=TOL),
+        "rank sum",
+    )
+    diff = np.subtract.outer(a, b)
+    require(
+        r["shift"] == np.median(diff, overwrite_input=True)
+        and abs(r["delta"] - np.sign(diff).mean()) < TOL,
+        "effects",
+    )
+    return {
+        "n": [len(a), len(b)],
+        "median_usd": [float(np.median(g)) for g in (a, b)],
+        **r,
+    }
+
+
+def reference(name, info):
+    (x, y), _, _ = load_columns(
+        TARGET / (name + ".csv"), [info["x"], info["y"]], missing="raise"
+    )
+    n = len(x)
+    u, v = [(2 * stats.rankdata(z) - n - 1).astype(np.int64) for z in (x, y)]
+    dot = int(u @ v)
+    rho = dot / math.sqrt(int(u @ u) * int(v @ v))
+    tau = float(stats.kendalltau(x, y).statistic)
+    require(
+        abs(nonpar.spearman(x, y)["statistic"] - rho) <= TOL
+        and abs(nonpar.kendall(x, y)["statistic"] - tau) <= TOL,
+        "live parity",
+    )
+    return {"kendall": tau, "spearman": rho, "dot": dot}
+
+
+def table(report):
+    r = report["survey"]
+    lines = [
+        "| 401(k) eligibility | Records | Median net financial assets (USD) |",
+        "|---|---:|---:|",
     ]
-    for name, label in (("kendall", "Kendall tau-b"), ("spearman", "Spearman rho")):
-        med = report["results"][name]["median_ms"]
-        cells = [
-            f"{med[k]:.3f}" if k in med else "unavailable"
-            for k in ("nonpar", "Python", "SciPy", "C", "Stata")
+    for label, n, med in zip(("Ineligible", "Eligible"), r["n"], r["median_usd"]):
+        lines.append(f"| {label} | {n:,} | {med:,.2f} |")
+    lines.extend(
+        [
+            "",
+            f"Ineligible minus eligible gives U = {r['statistic']:,.0f}, Cliff’s δ = {r['delta']:.6f} and a Hodges–Lehmann shift of {r['shift']:,.0f} USD. The tie-corrected two-sided p-value is {r['pvalue']:.5g}.",
+            "",
+            "| Data | Pairs | Kendall τ-b | Spearman ρ |",
+            "|---|---:|---:|---:|",
         ]
-        rows.append("| " + " | ".join([label, *cells]) + " |")
-    readme.write_text(
+    )
+    for name, case in report["cases"].items():
+        ref = case["reference"]
+        lines.append(
+            f"| {name.upper()} | {case['input']['n']:,} | {ref['kendall']:.12f} | {ref['spearman']:.12f} |"
+        )
+    lines.extend(
+        [
+            "",
+            "### Same-host timings",
+            "",
+            f"{report['host']['cpu']}, {RUNS} fresh processes per cell. Median milliseconds for compute and wall time. Error is the largest absolute difference across runs.",
+            "",
+            "| Data | Task | Engine | Compute | Wall | Max error |",
+            "|---|---|---|---:|---:|---:|",
+        ]
+    )
+    for name, case in report["cases"].items():
+        for method, results in case["results"].items():
+            for engine, m in results.items():
+                lines.append(
+                    f"| {name.upper()} | {method} | {engine} | {m['compute_ms']:.4f} | {m['wall_ms']:.4f} | {m['max_error']:.3g} |"
+                )
+    return "\n".join(lines)
+
+
+def run(refresh):
+    old = {} if refresh else json.loads(REPORT.read_text())
+    report = {
+        "host": environment() if refresh else old["host"],
+        "source_sha256": {
+            str(p): digest(p)
+            for p in [
+                Path("emitter.py"),
+                Path("kernels.s"),
+                *sorted(Path("nonpar").glob("*.py")),
+                *sorted(Path("benchmarks").glob("*.py")),
+                Path("benchmarks/reference.c"),
+                Path("benchmarks/bench.R"),
+                Path("benchmarks/bench_stata.do"),
+            ]
+        },
+        "runs": RUNS,
+        "tolerance": TOL,
+        "dot_repetitions": 1024,
+        "survey": survey(),
+        "cases": {},
+    }
+    for name in CASES:
+        info = prepare(name)
+        manifest = Path("data/MANIFEST.md").read_text()
+        require(
+            info["sha256"] in manifest and info["csv_sha256"] in manifest,
+            "input digest",
+        )
+        ref = reference(name, info)
+        results = {}
+        for method in METHODS:
+            results[method] = {}
+            if not refresh and method != "dot":
+                line = output(
+                    str(TARGET / "reference"),
+                    str(TARGET / (name + ".csv")),
+                    info["x"],
+                    info["y"],
+                    method,
+                )
+                _, value, _, n = line.split()
+                require(
+                    abs(float(value) - ref[method]) <= TOL and int(n) == info["n"],
+                    "C replay",
+                )
+            for engine in ENGINES[:2] if method == "dot" else ENGINES:
+                if not refresh:
+                    m = old["cases"][name]["results"][method][engine]
+                elif engine in ("Stata", "R"):
+                    cached = json.loads(
+                        (TARGET / f"{name}-{method}-{engine}.json").read_text()
+                    )
+                    require(info == cached["input"], "external input drift")
+                    m = cached["result"]
+                else:
+                    m = measure(engine, name, method, info)
+                samples = m["samples"]
+                require(
+                    len(samples) == RUNS
+                    and all(
+                        0 < s["compute_ms"] <= s["wall_ms"]
+                        and math.isfinite(s["wall_ms"])
+                        and math.isfinite(s["value"])
+                        for s in samples
+                    ),
+                    "invalid sample",
+                )
+                for key in ("compute_ms", "wall_ms"):
+                    require(
+                        m[key] == statistics.median(s[key] for s in samples), "median"
+                    )
+                err = max(abs(s["value"] - ref[method]) for s in samples)
+                require(err <= TOL, (name, method, engine, err))
+                results[method][engine] = {**m, "max_error": err}
+        report["cases"][name] = {"input": info, "reference": ref, "results": results}
+    before, rest = README.read_text().split("<!-- timings -->")
+    after = rest.split("<!-- end timings -->")[1]
+    doc = (
         before
         + "<!-- timings -->\n\n"
-        + "\n".join(rows)
+        + table(report)
         + "\n\n<!-- end timings -->"
         + after
     )
-    path.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
+    if refresh:
+        REPORT.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
+        README.write_text(doc)
+    else:
+        require(report == old and doc == README.read_text(), "report or README drift")
+    print(
+        "Verified source hashes, survey effects, live coefficients, medians and parity."
+    )
 
 
 if __name__ == "__main__":
-    run()
+    run("--refresh" in sys.argv)

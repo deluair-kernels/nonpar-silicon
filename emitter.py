@@ -1,8 +1,8 @@
-"""Emit a two-export, position independent arm64 Mach-O dylib."""
+"""Emit a five-export, position independent arm64 Mach-O dylib."""
 
-from pathlib import Path
 import struct
 import subprocess
+from pathlib import Path
 
 
 def words(*values):
@@ -44,6 +44,12 @@ def code():
     def inc(d):
         emit(0x91000400 | d << 5 | d)
 
+    def choose(d, a, b, cond):
+        emit(0x9A800000 | b << 16 | cond << 12 | a << 5 | d)
+
+    def increment_if(d, cond):
+        emit(0x9A800400 | d << 16 | (cond ^ 1) << 12 | d << 5 | d)
+
     # x0 input, x1 scratch, x2 length. Alternate buffers after each pass.
     mov(3, 31)
     emit(0xD2800024)
@@ -66,26 +72,30 @@ def code():
     label("merge")
     cmp(6, 7)
     branch("right", 0)
-    load(10, 0, 6)
     cmp(8, 9)
     branch("left", 0)
+    load(10, 0, 6)
     load(11, 0, 8)
-    cmp(10, 11)
-    branch("left", 13)
     emit(0xCB0600EC)  # sub x12,x7,x6
+    cmp(10, 11)
+    # Signed LE selects the left on ties. Only GT contributes inversions.
+    choose(10, 10, 11, 13)
+    choose(12, 12, 31, 12)
+    increment_if(6, 13)
+    increment_if(8, 12)
     add(3, 3, 12)
-    label("right")
-    cmp(8, 9)
-    branch("next", 0)
-    load(10, 0, 8)
-    inc(8)
-    branch("write")
-    label("left")
-    inc(6)
-    label("write")
     store(10, 1, 5)
     inc(5)
     branch("merge")
+    label("right")
+    mov(6, 8)
+    label("left")
+    load(10, 0, 6)
+    inc(6)
+    store(10, 1, 5)
+    inc(5)
+    cmp(5, 9)
+    branch("left", 3)
     label("next")
     cmp(5, 2)
     branch("run", 3)
@@ -97,19 +107,6 @@ def code():
     label("done")
     mov(0, 3)
     emit(0xD65F03C0)
-    label("dot")
-    emit(0x6F00E400)  # movi v0.2d,#0
-    label("pair")
-    emit(0xF100085F)
-    branch("tail", 3)
-    emit(0x3CC10401, 0x3CC10422, 0x4E62CC20, 0xD1000842)  # ldr q1/q2; fmla v0.2d; sub
-    branch("pair")
-    label("tail")
-    emit(0x7E70D800, 0xF100005F)
-    branch("return", 0)
-    emit(0xFD400001, 0xFD400022, 0x1F420020)
-    label("return")
-    emit(0xD65F03C0)
     for i, op in enumerate(ins):
         if isinstance(op, tuple):
             name, c = op
@@ -119,24 +116,51 @@ def code():
                 if c is None
                 else 0x54000000 | ((off & 0x7FFFF) << 5) | c
             )
-    return words(*ins), 4 * labels["dot"]
+    return words(*ins)
+
+
+def kernels():
+    # Copy only relocation-free text. No system linker or runtime imports.
+    obj = Path("target/kernels.o")
+    obj.parent.mkdir(exist_ok=True)
+    subprocess.run(
+        ["clang", "-arch", "arm64", "-c", "kernels.s", "-o", obj], check=True
+    )
+    raw = obj.read_bytes()
+    section = 32 + 72
+    name, _, addr, size, offset, _, _, relocs = struct.unpack_from(
+        "<16s16sQQIIII", raw, section
+    )
+    if name.rstrip(b"\0") != b"__text" or addr or relocs:
+        raise ValueError("expected relocation-free text at address zero")
+    base = raw[offset : offset + size]
+    symbols = subprocess.check_output(["nm", "-gn", obj]).splitlines()
+    exports = {
+        sym: int(value, 16)
+        for value, kind, sym in map(bytes.split, symbols)
+        if kind == b"T"
+    }
+    if set(exports) != {b"_dot", b"_order", b"_midranks", b"_gather"}:
+        raise ValueError("unexpected kernel exports")
+    exports[b"_inversions"] = len(base)
+    return base + code(), exports
 
 
 def build():
     page = 16384
-    body, dot = code()
+    body, exports = kernels()
     start = 1024
-    names = [b"_inversions\0", b"_dot\0"]
-    nodes = [b"\x03\0" + uleb(i) + b"\0" for i in (start, start + dot)]
-    root = 4 + sum(map(len, names))
-    trie = (
-        b"\0\2"
-        + names[0]
-        + uleb(root)
-        + names[1]
-        + uleb(root + len(nodes[0]))
-        + b"".join(nodes)
-    )
+    root = 2 + sum(len(name) + 2 for name in exports)
+    edges = bytearray([0, len(exports)])
+    nodes = bytearray()
+    for name, offset in exports.items():
+        edges.extend(name + b"\0" + uleb(root + len(nodes)))
+        terminal = b"\0" + uleb(start + offset)
+        nodes.extend(uleb(len(terminal)) + terminal + b"\0")
+    if len(edges) != root:
+        raise ValueError("export offsets need more than one byte")
+    trie = edges + nodes
+    link_size = 136
 
     def segment(name, off, prot, sections=b""):
         return (
@@ -148,7 +172,7 @@ def build():
                 off,
                 page,
                 off,
-                page,
+                page if sections else link_size,
                 prot,
                 prot,
                 int(bool(sections)),
@@ -178,7 +202,7 @@ def build():
         words(13, 48, 24, 0, 65536, 65536) + b"@rpath/nonpar.dylib".ljust(24, b"\0"),
         words(50, 24, 1, 0xB0000, 0xB0000, 0),
         words(0x80000033, 16, page, len(trie)),
-        words(2, 24, page + 64, 0, page + 64, 8),
+        words(2, 24, page + 128, 0, page + 128, 8),
         words(11, 80, *([0] * 18)),
     ]
     header = words(
@@ -189,7 +213,7 @@ def build():
     path.unlink(missing_ok=True)
     path.write_bytes(
         ((header + b"".join(commands)).ljust(start, b"\0") + body).ljust(page, b"\0")
-        + trie.ljust(page, b"\0")
+        + trie.ljust(link_size, b"\0")
     )
     subprocess.run(["codesign", "-s", "-", str(path)], check=True)
 

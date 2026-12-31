@@ -1,18 +1,21 @@
-from .core import kendall, spearman
-from .groups import kruskal, friedman, mcnemar, cochran
-from .rank import mann_whitney, wilcoxon, ks
+from .core import bootstrap, kendall, spearman
+from .groups import cochran, friedman, kruskal, mcnemar
 from .network import fisher, jonckheere
+from .rank import ks, mann_whitney, wilcoxon
 
 __all__ = [
-    "kendall",
-    "spearman",
-    "kruskal",
-    "friedman",
-    "mcnemar",
+    "bootstrap",
     "cochran",
-    "mann_whitney",
-    "wilcoxon",
-    "ks",
     "fisher",
+    "friedman",
     "jonckheere",
+    "kendall",
+    "kruskal",
+    "ks",
+    "mann_whitney",
+    "mcnemar",
+    "spearman",
+    "wilcoxon",
 ]
+
+from .files import analyze_file as analyze_file

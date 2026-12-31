@@ -1,7 +1,8 @@
-from itertools import combinations
-from math import sqrt, erfc, pi, exp, fsum
 from functools import lru_cache
-from .core import normal, chi, student, ranks, result, sample, ties
+from itertools import combinations
+from math import erfc, exp, fsum, pi, sqrt
+
+from .core import chi, normal, ranks, result, sample, student, ties
 from .network import counts
 
 
@@ -92,13 +93,20 @@ def friedman(rows, adjust=None):
     )
 
 
-def mcnemar(table):
+def mcnemar(table, method="exact", correction=True):
+    if not isinstance(correction, bool):
+        raise TypeError("expected boolean correction")
     a = counts(table)
     if len(a) != 2 or len(a[0]) != 2:
         raise ValueError("need 2 by 2 table")
     b, c = a[0][1], a[1][0]
     n = b + c
     t = min(b, c)
+    if method == "asymptotic":
+        q = max(0, abs(b - c) - int(correction)) ** 2 / n if n else 0
+        return result(q, chi(q, 1), discordant=n)
+    if method != "exact":
+        raise ValueError("expected exact or asymptotic")
     term = total = 1
     for j in range(1, t + 1):
         term = term * (n - j + 1) // j
@@ -107,7 +115,7 @@ def mcnemar(table):
 
 
 def cochran(rows):
-    a, n, k = rectangular(rows)
+    a, _n, k = rectangular(rows)
     if any(v not in (0, 1) for row in a for v in row):
         raise ValueError("need binary observations")
     r = list(map(sum, a))
